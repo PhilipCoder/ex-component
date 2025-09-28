@@ -1,6 +1,5 @@
 import exAttribute from "../../framework/base/ex-attribute.js";
 import { getHashValues } from "../../framework/ui/hashRoute.js";
-import { appendIs } from "../../framework/ui/appendIs.js";
 
 let cachedHtml = {};
 
@@ -39,7 +38,7 @@ class exInclude extends exAttribute {
         const response = await fetch(htmlRequest);
         if (response.ok){
             let html = await response.text();
-            cachedHtml[path] ??= appendIs(html);
+            cachedHtml[path] ??= html;
             html = cachedHtml[path];
             this.element.getRootElement().innerHTML = html;
         }

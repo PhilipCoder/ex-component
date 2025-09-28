@@ -1,3 +1,85 @@
+/**
+ * Observe attributes starting with "ex-" across a DOM subtree.
+ *
+ * @param {Element|Document} root     Where to observe (default document).
+ * @param {(el: Element, name: string, value: string, oldValue?: string|null) => void} onSet
+ *        Called when an "ex-" attribute is present/added/changed (and on initial scan).
+ * @param {(el: Element, name: string, oldValue?: string|null) => void} onRemove
+ *        Called when an "ex-" attribute is removed, or when an element with such attributes leaves the DOM.
+ * @returns {() => void} Call to stop observing.
+ */
+function observeExAttributes(root = document, onSet, onRemove) {
+  if (typeof onSet !== "function" || typeof onRemove !== "function") {
+    throw new TypeError("onSet and onRemove must be functions");
+  }
+
+  const isElement = n => n && n.nodeType === Node.ELEMENT_NODE;
+
+  const forEachExAttr = (el, fn) => {
+    for (const attr of el.attributes) {
+      if (attr.name.startsWith("ex-")) fn(el, attr.name, attr.value);
+    }
+  };
+
+  const walk = (node, fn) => {
+    if (!isElement(node)) return;
+    fn(node);
+    for (const child of node.querySelectorAll("*")) fn(child);
+  };
+
+  // Fire onSet for all existing attributes within the subtree.
+  walk(root instanceof Document ? root.documentElement : root, el => {
+    forEachExAttr(el, (e, name, value) => onSet(e, name, value, null));
+  });
+
+  const observer = new MutationObserver(mutations => {
+    for (const m of mutations) {
+      // Attribute changes (add/change/remove)
+      if (m.type === "childList") {
+        for (const added of m.addedNodes) {
+          walk(added, el => {
+            onSet(el);
+          });
+        }
+        // Node removals: fire onRemove for any "ex-" attrs on removed elements & descendants
+        for (const removed of m.removedNodes) {
+          walk(removed, el => {
+            // Even when detached, attributes are still readable
+            onRemove(el);
+          });
+        }
+      }
+    }
+  });
+
+  observer.observe(root, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeOldValue: true,
+    // attributeFilter is omitted so we also detect removal/rename across all attrs
+  });
+
+  return () => observer.disconnect();
+}
+
+// --- Example usage ---
+/*
+const stop = observeExAttributes(
+  document,
+  (el, name, value, oldValue) => {
+    console.log("[SET]", el, name, value, { oldValue });
+    // your handler here...
+  },
+  (el, name, oldValue) => {
+    console.log("[REMOVE]", el, name, { oldValue });
+    // your cleanup here...
+  }
+);
+
+// Later: stop();
+*/
+
 class _detachedElementContainer {
     detachedElements = new Map();
     positionMarkerElements = new Map();
@@ -1176,7 +1258,9 @@ class exBind extends exAttribute {
 
 class onClick extends exAttribute{
     init(){
-        this.addEvent("click", ()=>{this.runEvent();});
+        this.addEvent("click", ()=>{
+            this.runEvent();
+        });
     }
 }
 
@@ -1349,26 +1433,9 @@ class exRoute extends exAttribute {
     }
 }
 
-const appendIs = (htmlText) => {
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(htmlText, 'text/html'); // detached document
-
-        const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_ELEMENT);
-        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-            if (!node.tagName)
-                continue;
-
-            const exAttrs = Array.from(node.attributes).filter(a => a.name.startsWith('ex-'));
-            if (exAttrs.length){
-                node.setAttribute("is", `ex-${node.tagName.toLowerCase()}`);
-            }
-        }
-        return doc.body.outerHTML;
-    };
-
 let cachedHtml = {};
 
-let exInclude$1 = class exInclude extends exAttribute {
+class exInclude extends exAttribute {
     hashChangeEvent = null;
     async onConnected(){
         this.hashChangeEvent = window.addEventListener('hashchange', (event) => {this.dataCallback(this.getData());});
@@ -1403,7 +1470,7 @@ let exInclude$1 = class exInclude extends exAttribute {
         const response = await fetch(htmlRequest);
         if (response.ok){
             let html = await response.text();
-            cachedHtml[path] ??= appendIs(html);
+            cachedHtml[path] ??= html;
             html = cachedHtml[path];
             this.element.getRootElement().innerHTML = html;
         }
@@ -1412,7 +1479,7 @@ let exInclude$1 = class exInclude extends exAttribute {
     onDisconnected(){
         window.removeEventListener('hashchange', this.hashChangeEvent);
     }
-};
+}
 
 let proxyIdSymbol$1 = Symbol.for("proxyIdSymbol");
 class exModel extends exAttribute {
@@ -1733,7 +1800,7 @@ attributeRegistry.registerAttribute("ex-on-click", onClick);
 attributeRegistry.registerAttribute("ex-repeat", exLoop);
 attributeRegistry.registerAttribute("ex-if", exIf);
 attributeRegistry.registerAttribute("ex-route", exRoute);
-attributeRegistry.registerAttribute("ex-include", exInclude$1);
+attributeRegistry.registerAttribute("ex-include", exInclude);
 attributeRegistry.registerAttribute("ex-model", exModel);
 attributeRegistry.registerAttribute("ex-disabled", exDisabled);
 attributeRegistry.registerAttribute("ex-classes", exClass);
@@ -1820,441 +1887,211 @@ class _connectedQueue {
 }
 const connectedQueue = new _connectedQueue();
 
-const exElement = (baseClass = HTMLElement) => {
-    return class extends baseClass {
-        /**
-         * Object containing values assigned via ex-data attributes.
-         * @type {object}
-         */
-        data = {}
+const exElementWrapper = (targetElement) => {
 
-        /**
-         * Indicates if data bindings are simple bindings.
-         * @type {object}
-         */
-        dataBindings = {}
-
-        /**
-         * Path to the HTML template of the element that should be loaded into the InnerHTML
-         */
-        templatePath = null
-
-        /**
-         * Indicates if the scope should inherit from it's parent, behave as a lexical scope.
-         */
-        shouldInheritScope = true;
-        /**
-         * If true a new scope will be created. If shouldInheritScope is true, a new scope will be created with the properties of the parent scope. Else an empty scope will be created.
-         */
-        shouldCreateNewScope = false;
-        /**
-        * If set to true, the element will be a virtual element. 
-        * Virtual elements are removed from the DOM as soon as they are connected. When the "onConnected" method resolves, the children of the element is added in it's place.
-        */
-        isVirtual = false;
-
-        hasRendered = false;
-        /**
-         * Element DOM operations.
-         */
-        DOM = {
-            /**
-             * Checks if the element is attached to the DOM
-             * @returns true if the element is attached else false;
-             */
-            isAttached: () => {
-                return detachedElementContainer.isAttached(this);
-            },
-            /**
-             * Moves element instance to a container running in the background, allowing the element to run even while detached from the DOM.
-             */
-            persistInstance: () => {
-                detachedElementContainer.addElement(this.parentElement, this);
-            },
-            /**
-             * Removes the element from the DOM and replacing it with a comment. Comment is a bookmark to indicate where the element should be inserted when reattached.
-             * @param {String} comment Bookmark comment. Can be anything.
-             */
-            detach: (comment = "Detached Element") => {
-                detachedElementContainer.detach(this, comment);
-            },
-            /**
-             * Attach the element to the DOM replacing the bookmark comment.
-             */
-            attach: () => {
-                detachedElementContainer.attach(this);
-            },
-            /**
-             * Replaces a detached element with another element.
-             * @param {HTMLElement} replacement 
-             */
-            attachReplacement: (replacement) => {
-                detachedElementContainer.attachReplacement(this, replacement);
-            },
-            /**
-            * Replaces a detached element with another elements.
-            * @param {Array<HTMLElement>} replacements 
-            */
-            attachReplacements: (replacements) => {
-                detachedElementContainer.attachReplacements(this, replacements);
-            }
-        }
-
-        /**
-         *  System event when element attached to DOM 
-         * @virtual
-         */
-        async onConnected() { }
-
-        async load() {
-            if (!this.isConnected) return;
-            this._scope = this._scope ?? getComponentState(this);
-            let originalInnerHtml = this.innerHTML;
-            if (this.isVirtual) {
-                this.innerHTML = "";
-            }
-            if (this.shouldCreateNewScope) {
-                this.createScope(this.shouldCreateNewScope, this.shouldInheritScope);
-            }            await this.attributeManager.connectedCallback(this);
-            if (this.isVirtual) this.DOM.detach();
-            await this.onConnected?.();
-            if (this.templatePath) {
-                await this.loadHTML(this.templatePath, this.getRootElement());
-                this.onLoaded(this);
-            }
-            if (this.isVirtual) {
-                this.innerHTML = originalInnerHtml;
-                this.DOM.attachReplacements(Array.from(this.children));
-            }            if (this.hasRendered){
-                return;
-            }
-            this.hasRendered = true;
-            
-        }
-
-        /**
-         * Callback when compenent is done loading template
-         */
-        async onLoaded(element){
-            
-        }
-
-        /**
-         * System event when element connected to DOM 
-         * DO NOT OVERRIDE. Use onConnected instead.
-         * @protected
-         */
-        async connectedCallback() {
-            if (this.tagName.toLowerCase() == "body"){
-                this.innerHTML = appendIs(this.innerHTML);
-            }
-            connectedQueue.addElement(this);
-        }
-
-        async loadHTML(url, targetElement) {
-            if (url) {
-                const response = await fetch(new Request(url));
-                if (response.ok) {
-                    let html = await response.text();
-                    (targetElement ?? this).innerHTML = html;
-                }
-            }
-        }
-
-        /**
-         *  System event when element disconnected from DOM 
-         * @virtual
-         */
-        async onDisconnected() { }
-
-        /**
-         * System event when element disconnected to DOM 
-         * DO NOT OVERRIDE. Use onDisconnected instead.
-         * @protected
-         */
-        disconnectedCallback() {
-            this.onDisconnected?.();
-            this.attributeManager.disconnectedCallback(this);
-            detachedElementContainer.parentDisconnected(this);
-        }
-
-        /** @protected*/
-        get scope() { return this._scope = this._scope ?? getComponentState(this); } //fixed
-
-        /** @protected*/
-        set scope(value) { this._scope = value; } //fixed
-
-        /** @protected */
-        get attributeManager() { return this._attributeManager = this._attributeManager || new elementAttributeManager(); }
-
-        /** @protected */
-        set attributeManager(value) { this._attributeManager = value; }
-
-        /** @protected */
-        get hasScope() { return !!this._scope; } //fixed
-
-        /** @protected */
-        createScope(newScopeObjectInstance, shouldInheritScope, entriesToKeep = {}) {
-            this._scope = newScopeObjectInstance ? new scope(shouldInheritScope ? ({ ...(this.scope?._target ?? {}) }) : entriesToKeep) : new scope(this.scope?._target ?? {});
-        }
-        /** @protected */
-        getRootElement() {
-            if (!this.data.shadow)
-                return this;
-            let result = this.attachShadow({ mode: "open" });
-            result.scope = this.scope;
-            return result;
-        }
+    if (targetElement.DOM !== undefined){
+        return targetElement;
     }
+    /**
+     * Object containing values assigned via ex-data attributes.
+     * @type {object}
+     */
+    targetElement.data = {};
+
+    /**
+     * Indicates if data bindings are simple bindings.
+     * @type {object}
+     */
+    targetElement.dataBindings = {};
+
+    /**
+     * Path to the HTML template of the element that should be loaded into the InnerHTML
+     */
+    targetElement.templatePath = null;
+
+    /**
+     * Indicates if the scope should inherit from it's parent, behave as a lexical scope.
+     */
+    targetElement.shouldInheritScope = true;
+    /**
+     * If true a new scope will be created. If shouldInheritScope is true, a new scope will be created with the properties of the parent scope. Else an empty scope will be created.
+     */
+    targetElement.shouldCreateNewScope = false;
+    /**
+    * If set to true, the element will be a virtual element. 
+    * Virtual elements are removed from the DOM as soon as they are connected. When the "onConnected" method resolves, the children of the element is added in it's place.
+    */
+    targetElement.isVirtual = false;
+
+    targetElement.hasRendered = false;
+    /**
+     * Element DOM operations.
+     */
+    targetElement.DOM = {
+        /**
+         * Checks if the element is attached to the DOM
+         * @returns true if the element is attached else false;
+         */
+        isAttached: () => {
+            return detachedElementContainer.isAttached(undefined);
+        },
+        /**
+         * Moves element instance to a container running in the background, allowing the element to run even while detached from the DOM.
+         */
+        persistInstance: () => {
+            detachedElementContainer.addElement(undefined.parentElement, undefined);
+        },
+        /**
+         * Removes the element from the DOM and replacing it with a comment. Comment is a bookmark to indicate where the element should be inserted when reattached.
+         * @param {String} comment Bookmark comment. Can be anything.
+         */
+        detach: (comment = "Detached Element") => {
+            detachedElementContainer.detach(undefined, comment);
+        },
+        /**
+         * Attach the element to the DOM replacing the bookmark comment.
+         */
+        attach: () => {
+            detachedElementContainer.attach(undefined);
+        },
+        /**
+         * Replaces a detached element with another element.
+         * @param {HTMLElement} replacement 
+         */
+        attachReplacement: (replacement) => {
+            detachedElementContainer.attachReplacement(undefined, replacement);
+        },
+        /**
+        * Replaces a detached element with another elements.
+        * @param {Array<HTMLElement>} replacements 
+        */
+        attachReplacements: (replacements) => {
+            detachedElementContainer.attachReplacements(undefined, replacements);
+        }
+    };
+
+    /**
+     *  System event when element attached to DOM 
+     * @virtual
+     */
+    targetElement.onConnected = async function() { };
+
+    targetElement.load = async function () {
+        if (!this.isConnected) return;
+        this._scope = this._scope ?? getComponentState(this);
+        let originalInnerHtml = this.innerHTML;
+        if (this.isVirtual) {
+            this.innerHTML = "";
+        }
+        if (this.shouldCreateNewScope) {
+            this.createScope(this.shouldCreateNewScope, this.shouldInheritScope);
+        }        await this.attributeManager.connectedCallback(this);
+        if (this.isVirtual) this.DOM.detach();
+        await this.onConnected?.();
+        if (this.templatePath) {
+            await this.loadHTML(this.templatePath, this.getRootElement());
+            this.onLoaded(this);
+        }
+        if (this.isVirtual) {
+            this.innerHTML = originalInnerHtml;
+            this.DOM.attachReplacements(Array.from(this.children));
+        }        if (this.hasRendered) {
+            return;
+        }
+        this.hasRendered = true;
+    };
+
+    /**
+     * Callback when compenent is done loading template
+     */
+    targetElement.onLoaded = function (element) {
+
+    };
+
+    /**
+     * System event when element connected to DOM 
+     * DO NOT OVERRIDE. Use onConnected instead.
+     * @protected
+     */
+    targetElement.connectedCallback = async function () {
+        connectedQueue.addElement(this);
+    };
+
+    targetElement.loadHTML = async function (url, targetElement) {
+        if (url) {
+            const response = await fetch(new Request(url));
+            if (response.ok) {
+                let html = await response.text();
+                (targetElement ?? this).innerHTML = html;
+            }
+        }
+    };
+
+    /**
+     *  System event when element disconnected from DOM 
+     * @virtual
+     */
+    targetElement.onDisconnected = async function () { };
+
+    /**
+     * System event when element disconnected to DOM 
+     * DO NOT OVERRIDE. Use onDisconnected instead.
+     * @protected
+     */
+    targetElement.disconnectedCallback = function () {
+        this.onDisconnected?.();
+        this.attributeManager.disconnectedCallback(this);
+        detachedElementContainer.parentDisconnected(this);
+    };
+
+
+    /** @protected */
+    targetElement.createScope = function (newScopeObjectInstance, shouldInheritScope, entriesToKeep = {}) {
+        this._scope = newScopeObjectInstance ? new scope(shouldInheritScope ? ({ ...(this.scope?._target ?? {}) }) : entriesToKeep) : new scope(this.scope?._target ?? {});
+    };
+    /** @protected */
+    targetElement.getRootElement = function () {
+        if (!this.data.shadow)
+            return this;
+        let result = this.attachShadow({ mode: "open" });
+        result.scope = this.scope;
+        return result;
+    };
+    if (targetElement.scope){
+        targetElement._scope = targetElement.scope;
+    }
+    try{
+        Object.defineProperty(targetElement, "scope", {
+            get: function () { return this._scope = this._scope ?? getComponentState(this); },
+            set: function (value) { this._scope = value; }
+        });
+
+        Object.defineProperty(targetElement, "attributeManager", {
+            get: function () { return this._attributeManager = this._attributeManager || new elementAttributeManager(); },
+            set: function (value) { this._attributeManager = value; }
+        });
+
+        Object.defineProperty(targetElement, "hasScope", {
+            get: function () { return !!this._scope; },
+        });
+    }catch(E)
+    {
+        debugger
+    }
+
 };
 
-class exInclude extends exElement(HTMLDivElement) {
-    
-    async onConnected() {
-        if (!this.data.path) {
-            throw 'No path value defined for include.';
-        }
-        this.loadHTML(this.data.path, this.getRootElement());
-    }
-}
-
-/**
- * Observe attributes starting with "ex-" across a DOM subtree.
- *
- * @param {Element|Document} root     Where to observe (default document).
- * @param {(el: Element, name: string, value: string, oldValue?: string|null) => void} onSet
- *        Called when an "ex-" attribute is present/added/changed (and on initial scan).
- * @param {(el: Element, name: string, oldValue?: string|null) => void} onRemove
- *        Called when an "ex-" attribute is removed, or when an element with such attributes leaves the DOM.
- * @returns {() => void} Call to stop observing.
- */
-function observeExAttributes(root = document, onSet, onRemove) {
-  if (typeof onSet !== "function" || typeof onRemove !== "function") {
-    throw new TypeError("onSet and onRemove must be functions");
-  }
-
-  const isElement = n => n && n.nodeType === Node.ELEMENT_NODE;
-
-  const forEachExAttr = (el, fn) => {
-    for (const attr of el.attributes) {
-      if (attr.name.startsWith("ex-")) fn(el, attr.name, attr.value);
-    }
-  };
-
-  const walk = (node, fn) => {
-    if (!isElement(node)) return;
-    fn(node);
-    for (const child of node.querySelectorAll("*")) fn(child);
-  };
-
-  // Fire onSet for all existing attributes within the subtree.
-  walk(root instanceof Document ? root.documentElement : root, el => {
-    forEachExAttr(el, (e, name, value) => onSet(e, name, value, null));
-  });
-
-  const observer = new MutationObserver(mutations => {
-    for (const m of mutations) {
-      // Attribute changes (add/change/remove)
-      if (m.type === "attributes") {
-        const name = m.attributeName;
-        if (!name || !name.startsWith("ex-") || !isElement(m.target)) continue;
-
-        const el = /** @type {Element} */ (m.target);
-        const newVal = el.getAttribute(name);
-        const oldVal = m.oldValue ?? null;
-
-        if (newVal === null) {
-          // Attribute removed
-          onRemove(el, name, oldVal);
-        } else {
-          // Attribute added or changed
-          onSet(el, name, newVal, oldVal);
-        }
-      }
-
-      // Node additions: fire onSet for any "ex-" attrs on new elements & descendants
-      if (m.type === "childList") {
-        for (const added of m.addedNodes) {
-          walk(added, el => {
-            forEachExAttr(el, (e, name, value) => onSet(e, name, value, null));
-          });
-        }
-        // Node removals: fire onRemove for any "ex-" attrs on removed elements & descendants
-        for (const removed of m.removedNodes) {
-          walk(removed, el => {
-            // Even when detached, attributes are still readable
-            forEachExAttr(el, (e, name) => {
-              const oldVal = e.getAttribute(name);
-              onRemove(e, name, oldVal);
-            });
-          });
-        }
-      }
-    }
-  });
-
-  observer.observe(root, {
-    subtree: true,
-    childList: true,
-    attributes: true,
-    attributeOldValue: true,
-    // attributeFilter is omitted so we also detect removal/rename across all attrs
-  });
-
-  return () => observer.disconnect();
-}
-
-// --- Example usage ---
-/*
-const stop = observeExAttributes(
-  document,
-  (el, name, value, oldValue) => {
-    console.log("[SET]", el, name, value, { oldValue });
-    // your handler here...
-  },
-  (el, name, oldValue) => {
-    console.log("[REMOVE]", el, name, { oldValue });
-    // your cleanup here...
-  }
-);
-
-// Later: stop();
-*/
-
-observeExAttributes(document, 
-    (element,name, value)=>{
-        console.log("added");
-        console.log(element);
-        console.log(name);
-        console.log(value);
-    },(element,name, value)=>{
-        console.log("removed");
-        console.log(element);
-        console.log(name);
-        console.log(value);
+observeExAttributes(
+    document.body, 
+    (element) => {
+        exElementWrapper(element);
+        element.connectedCallback?.();
+    },
+    (element) => {
+        element?.disconnectedCallback?.();
     });
-
-customElements.define('ex-a', exElement(HTMLAnchorElement), { extends: "a" });
-customElements.define('ex-abbr', exElement(HTMLElement), { extends: "abbr" });
-customElements.define('ex-acronym', exElement(HTMLElement), { extends: "acronym" });
-customElements.define('ex-address', exElement(HTMLElement), { extends: "address" });
-customElements.define('ex-area', exElement(HTMLAreaElement), { extends: "area" });
-customElements.define('ex-article', exElement(HTMLElement), { extends: "article" });
-customElements.define('ex-aside', exElement(HTMLElement), { extends: "aside" });
-customElements.define('ex-audio', exElement(HTMLAudioElement), { extends: "audio" });
-customElements.define('ex-b', exElement(HTMLElement), { extends: "b" });
-customElements.define('ex-base', exElement(HTMLBaseElement), { extends: "base" });
-customElements.define('ex-basefont', exElement(HTMLElement), { extends: "basefont" });
-customElements.define('ex-bdi', exElement(HTMLElement), { extends: "bdi" });
-customElements.define('ex-bdo', exElement(HTMLElement), { extends: "bdo" });
-customElements.define('ex-big', exElement(HTMLElement), { extends: "big" });
-customElements.define('ex-blockquote', exElement(HTMLQuoteElement), { extends: "blockquote" });
-customElements.define('ex-body', exElement(HTMLBodyElement), { extends: "body" });
-customElements.define('ex-br', exElement(HTMLBRElement), { extends: "br" });
-customElements.define('ex-button', exElement(HTMLButtonElement), { extends: "button" });
-customElements.define('ex-canvas', exElement(HTMLCanvasElement), { extends: "canvas" });
-customElements.define('ex-caption', exElement(HTMLTableCaptionElement), { extends: "caption" });
-customElements.define('ex-center', exElement(HTMLElement), { extends: "center" });
-customElements.define('ex-cite', exElement(HTMLElement), { extends: "cite" });
-customElements.define('ex-code', exElement(HTMLElement), { extends: "code" });
-customElements.define('ex-col', exElement(HTMLTableColElement), { extends: "col" });
-customElements.define('ex-colgroup', exElement(HTMLTableColElement), { extends: "colgroup" });
-customElements.define('ex-data', exElement(HTMLDataElement), { extends: "data" });
-customElements.define('ex-datalist', exElement(HTMLDataListElement), { extends: "datalist" });
-customElements.define('ex-dd', exElement(HTMLElement), { extends: "dd" });
-customElements.define('ex-del', exElement(HTMLModElement), { extends: "del" });
-customElements.define('ex-details', exElement(HTMLDetailsElement), { extends: "details" });
-customElements.define('ex-dfn', exElement(HTMLElement), { extends: "dfn" });
-customElements.define('ex-div', exElement(HTMLDivElement), { extends: "div" });
-customElements.define('ex-dl', exElement(HTMLDListElement), { extends: "dl" });
-customElements.define('ex-dt', exElement(HTMLElement), { extends: "dt" });
-customElements.define('ex-em', exElement(HTMLElement), { extends: "em" });
-customElements.define('ex-embed', exElement(HTMLEmbedElement), { extends: "embed" });
-customElements.define('ex-fieldset', exElement(HTMLFieldSetElement), { extends: "fieldset" });
-customElements.define('ex-figcaption', exElement(HTMLElement), { extends: "figcaption" });
-customElements.define('ex-figure', exElement(HTMLElement), { extends: "figure" });
-customElements.define('ex-font', exElement(HTMLFontElement), { extends: "font" });
-customElements.define('ex-footer', exElement(HTMLElement), { extends: "footer" });
-customElements.define('ex-form', exElement(HTMLFormElement), { extends: "form" });
-customElements.define('ex-head', exElement(HTMLHeadElement), { extends: "head" });
-customElements.define('ex-header', exElement(HTMLElement), { extends: "header" });
-customElements.define('ex-hr', exElement(HTMLHRElement), { extends: "hr" });
-customElements.define('ex-html', exElement(HTMLHtmlElement), { extends: "html" });
-customElements.define('ex-i', exElement(HTMLElement), { extends: "i" });
-customElements.define('ex-iframe', exElement(HTMLIFrameElement), { extends: "iframe" });
-customElements.define('ex-img', exElement(HTMLImageElement), { extends: "img" });
-customElements.define('ex-image', exElement(HTMLImageElement), { extends: "img" });
-customElements.define('ex-input', exElement(HTMLInputElement), { extends: "input" });
-customElements.define('ex-ins', exElement(HTMLModElement), { extends: "ins" });
-customElements.define('ex-kbd', exElement(HTMLElement), { extends: "kbd" });
-customElements.define('ex-label', exElement(HTMLLabelElement), { extends: "label" });
-customElements.define('ex-legend', exElement(HTMLLegendElement), { extends: "legend" });
-customElements.define('ex-li', exElement(HTMLLIElement), { extends: "li" });
-customElements.define('ex-link', exElement(HTMLLinkElement), { extends: "link" });
-customElements.define('ex-main', exElement(HTMLElement), { extends: "main" });
-customElements.define('ex-map', exElement(HTMLMapElement), { extends: "map" });
-customElements.define('ex-mark', exElement(HTMLElement), { extends: "mark" });
-customElements.define('ex-meta', exElement(HTMLMetaElement), { extends: "meta" });
-customElements.define('ex-meter', exElement(HTMLMeterElement), { extends: "meter" });
-customElements.define('ex-nav', exElement(HTMLElement), { extends: "nav" });
-customElements.define('ex-noframes', exElement(HTMLElement), { extends: "noframes" });
-customElements.define('ex-noscript', exElement(HTMLElement), { extends: "noscript" });
-customElements.define('ex-object', exElement(HTMLObjectElement), { extends: "object" });
-customElements.define('ex-ol', exElement(HTMLOListElement), { extends: "ol" });
-customElements.define('ex-optgroup', exElement(HTMLOptGroupElement), { extends: "optgroup" });
-customElements.define('ex-option', exElement(HTMLOptionElement), { extends: "option" });
-customElements.define('ex-output', exElement(HTMLOutputElement), { extends: "output" });
-customElements.define('ex-p', exElement(HTMLParagraphElement), { extends: "p" });
-customElements.define('ex-picture', exElement(HTMLPictureElement), { extends: "picture" });
-customElements.define('ex-pre', exElement(HTMLPreElement), { extends: "pre" });
-customElements.define('ex-progress', exElement(HTMLProgressElement), { extends: "progress" });
-customElements.define('ex-q', exElement(HTMLQuoteElement), { extends: "q" });
-customElements.define('ex-rp', exElement(HTMLElement), { extends: "rp" });
-customElements.define('ex-rt', exElement(HTMLElement), { extends: "rt" });
-customElements.define('ex-ruby', exElement(HTMLElement), { extends: "ruby" });
-customElements.define('ex-s', exElement(HTMLElement), { extends: "s" });
-customElements.define('ex-samp', exElement(HTMLElement), { extends: "samp" });
-customElements.define('ex-script', exElement(HTMLScriptElement), { extends: "script" });
-customElements.define('ex-section', exElement(HTMLElement), { extends: "section" });
-customElements.define('ex-select', exElement(HTMLSelectElement), { extends: "select" });
-customElements.define('ex-small', exElement(HTMLElement), { extends: "small" });
-customElements.define('ex-source', exElement(HTMLSourceElement), { extends: "source" });
-customElements.define('ex-span', exElement(HTMLSpanElement), { extends: "span" });
-customElements.define('ex-strike', exElement(HTMLElement), { extends: "strike" });
-customElements.define('ex-strong', exElement(HTMLElement), { extends: "strong" });
-customElements.define('ex-style', exElement(HTMLStyleElement), { extends: "style" });
-customElements.define('ex-sub', exElement(HTMLElement), { extends: "sub" });
-customElements.define('ex-summary', exElement(HTMLElement), { extends: "summary" });
-customElements.define('ex-sup', exElement(HTMLElement), { extends: "sup" });
-customElements.define('ex-table', exElement(HTMLTableElement), { extends: "table" });
-customElements.define('ex-tbody', exElement(HTMLTableSectionElement), { extends: "tbody" });
-customElements.define('ex-td', exElement(HTMLTableCellElement), { extends: "td" });
-customElements.define('ex-template', exElement(HTMLTemplateElement), { extends: "template" });
-customElements.define('ex-textarea', exElement(HTMLTextAreaElement), { extends: "textarea" });
-customElements.define('ex-tfoot', exElement(HTMLTableSectionElement), { extends: "tfoot" });
-customElements.define('ex-th', exElement(HTMLTableCellElement), { extends: "th" });
-customElements.define('ex-thead', exElement(HTMLTableSectionElement), { extends: "thead" });
-customElements.define('ex-time', exElement(HTMLTimeElement), { extends: "time" });
-customElements.define('ex-title', exElement(HTMLTitleElement), { extends: "title" });
-customElements.define('ex-tr', exElement(HTMLTableRowElement), { extends: "tr" });
-customElements.define('ex-track', exElement(HTMLTrackElement), { extends: "track" });
-customElements.define('ex-tt', exElement(HTMLElement), { extends: "tt" });
-customElements.define('ex-u', exElement(HTMLElement), { extends: "u" });
-customElements.define('ex-ul', exElement(HTMLUListElement), { extends: "ul" });
-customElements.define('ex-var', exElement(HTMLElement), { extends: "var" });
-customElements.define('ex-video', exElement(HTMLVideoElement), { extends: "video" });
-customElements.define('ex-wbr', exElement(HTMLElement), { extends: "wbr" });
-
-customElements.define('ex-h1', exElement(HTMLHeadingElement), { extends: "h1" });
-customElements.define('ex-h2', exElement(HTMLHeadingElement), { extends: "h2" });
-customElements.define('ex-h3', exElement(HTMLHeadingElement), { extends: "h3" });
-customElements.define('ex-h4', exElement(HTMLHeadingElement), { extends: "h4" });
-customElements.define('ex-h5', exElement(HTMLHeadingElement), { extends: "h5" });
-customElements.define('ex-h6', exElement(HTMLHeadingElement), { extends: "h6" });
-
-customElements.define("ex-include", exInclude, { extends: "div" });
 
 var customElements$1 = customElements;
 
-export { attributeRegistry, customElements$1 as elementRegistry, exAttribute, exElement, customElements$1 as stateManager };
+export { attributeRegistry, customElements$1 as elementRegistry, exAttribute, customElements$1 as stateManager };
 //# sourceMappingURL=ex-component.js.map

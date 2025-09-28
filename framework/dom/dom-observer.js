@@ -35,38 +35,17 @@ export default function observeExAttributes(root = document, onSet, onRemove) {
   const observer = new MutationObserver(mutations => {
     for (const m of mutations) {
       // Attribute changes (add/change/remove)
-      if (m.type === "attributes") {
-        const name = m.attributeName;
-        if (!name || !name.startsWith("ex-") || !isElement(m.target)) continue;
-
-        const el = /** @type {Element} */ (m.target);
-        const newVal = el.getAttribute(name);
-        const oldVal = m.oldValue ?? null;
-
-        if (newVal === null) {
-          // Attribute removed
-          onRemove(el, name, oldVal);
-        } else {
-          // Attribute added or changed
-          onSet(el, name, newVal, oldVal);
-        }
-      }
-
-      // Node additions: fire onSet for any "ex-" attrs on new elements & descendants
       if (m.type === "childList") {
         for (const added of m.addedNodes) {
           walk(added, el => {
-            forEachExAttr(el, (e, name, value) => onSet(e, name, value, null));
+            onSet(el);
           });
         }
         // Node removals: fire onRemove for any "ex-" attrs on removed elements & descendants
         for (const removed of m.removedNodes) {
           walk(removed, el => {
             // Even when detached, attributes are still readable
-            forEachExAttr(el, (e, name) => {
-              const oldVal = e.getAttribute(name);
-              onRemove(e, name, oldVal);
-            });
+            onRemove(el);
           });
         }
       }
